@@ -1,0 +1,55 @@
+# Dependencies
+node_modules
+package-lock.json
+
+# Environment variables
+.env
+.env.local
+.env.production
+.env.*.local
+
+# Build outputs
+dist
+build
+.next
+out
+coverage
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# IDE
+.vscode
+.idea
+*.sublime-project
+*.sublime-workspace
+
+# Cloud
+.vercel
+.azure
+
+# Application data
+backend/data/
+backend/uploads/
+*.pdf
+*.docx
+
+# Documentation (internal use only)
+.docs/
+
+# Test files (optional - remove if you want to commit test files)
+# backend/test_*.js
+# backend/test_*.txt
+# backend/test_*.pdf
+
+

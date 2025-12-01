@@ -46,6 +46,7 @@ backend/uploads/
 
 # Documentation (internal use only)
 .docs/
+docs/
 
 # Test files (optional - remove if you want to commit test files)
 # backend/test_*.js

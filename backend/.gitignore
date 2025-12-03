@@ -12,3 +12,4 @@ dist
 .azure
 local.settings.json
 __azurite_*
+.serverless

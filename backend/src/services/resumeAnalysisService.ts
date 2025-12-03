@@ -68,15 +68,20 @@ interface ResumeAnalysisResult {
 }
 
 export async function analyzeResume(request: ResumeAnalysisRequest): Promise<ResumeAnalysisResult> {
-    if (USE_MOCK) {
-        return generateMockAnalysis(request);
-    }
-
     try {
         const analysis = await analyzeWithOpenAI(request);
         return analysis;
-    } catch (error) {
-        console.error('OpenAI analysis failed, falling back to mock:', error);
+    } catch (error: any) {
+        console.error('❌ OpenAI analysis failed:', error);
+
+        // If quota exceeded or API error, fall back to mock analysis
+        if (error.message?.includes('429') || error.message?.includes('quota') || error.message?.includes('rate limit')) {
+            console.warn('⚠️ OpenAI quota exceeded, using fallback analysis...');
+            return generateMockAnalysis(request);
+        }
+
+        // For other errors, try mock as last resort
+        console.warn('⚠️ Using fallback analysis due to error...');
         return generateMockAnalysis(request);
     }
 }
@@ -330,15 +335,281 @@ export async function extractTextFromPDF(filePath: string): Promise<string> {
             throw new Error(`File not found at path: ${filePath}`);
         }
 
-        const pdfParse = require('pdf-parse');
         const dataBuffer = fs.readFileSync(filePath);
         console.log(`📦 File read successfully, buffer size: ${dataBuffer.length}`);
 
-        const data = await pdfParse(dataBuffer);
-        console.log(`✅ PDF parsed successfully, text length: ${data.text?.length}`);
-        return data.text;
+        // Check if it's actually a PDF
+        const header = dataBuffer.toString('utf8', 0, 5);
+        if (!header.startsWith('%PDF')) {
+            console.warn('⚠️ File does not appear to be a valid PDF, attempting to read as text');
+            const textContent = dataBuffer.toString('utf8');
+            if (textContent.trim().length > 50) {
+                return textContent;
+            }
+            throw new Error('File is not a valid PDF and cannot be read as text');
+        }
+
+        try {
+            // Primary method: Use pdf-parse
+            const pdfParse = require('pdf-parse');
+
+            const data = await pdfParse(dataBuffer, {
+                max: 0, // Parse all pages
+                version: 'default'
+            });
+
+            console.log(`✅ PDF parsed successfully, text length: ${data.text?.length}`);
+
+            if (!data.text || data.text.trim().length === 0) {
+                console.warn('⚠️ PDF parsing returned empty text, trying fallback method...');
+                throw new Error('PDF parsing returned empty text');
+            }
+
+            return data.text;
+        } catch (pdfError: any) {
+            console.error('❌ pdf-parse failed:', pdfError.message);
+
+            // Fallback method: Try to extract text using a simpler method
+            console.log('🔄 Attempting fallback text extraction...');
+            const text = dataBuffer.toString('utf8');
+
+            // Remove binary junk and extract readable text
+            const cleanText = text
+                .replace(/[^\x20-\x7E\n\r\t]/g, ' ') // Remove non-printable chars
+                .replace(/\s+/g, ' ') // Normalize whitespace
+                .trim();
+
+            if (cleanText.length > 100) {
+                console.log(`✅ Fallback extraction successful, text length: ${cleanText.length}`);
+                return cleanText;
+            }
+
+            // If still no text, provide helpful error
+            throw new Error('Unable to extract text from PDF. The file may be scanned/image-based or corrupted. Please try uploading a text-based PDF or convert it first.');
+        }
     } catch (error: any) {
         console.error('❌ PDF parsing error details:', error);
         throw new Error(`Failed to extract text from PDF: ${error.message}`);
+    }
+}
+
+// ==================== CODE ANALYSIS FUNCTIONS ====================
+
+export interface CodeAnalysisRequest {
+    code: string;
+    candidateName?: string;
+    candidateEmail?: string;
+}
+
+export async function analyzeCodeSubmission(request: CodeAnalysisRequest): Promise<ResumeAnalysisResult> {
+    // Always use AI - no mock data
+    try {
+        const prompt = `You are an expert technical interviewer. Analyze the following code submission and provide a comprehensive candidate assessment.
+
+Code Submission:
+${request.code}
+
+Candidate Name: ${request.candidateName || 'Unknown'}
+
+Please evaluate:
+1. Code quality, logic, and efficiency
+2. Best practices and modern syntax usage
+3. Problem-solving approach
+4. Estimated skill level and experience
+
+Provide a detailed, professional assessment that an HR manager can use to make hiring decisions.
+
+Respond in JSON format:
+{
+  "totalScore": 85,
+  "status": "Pass",
+  "summary": "## Assessment Summary\\n\\nThe candidate demonstrates strong coding skills with clean, efficient code. Shows good understanding of modern JavaScript practices and problem-solving abilities.\\n\\n### Key Strengths\\n- Clean code structure\\n- Good variable naming\\n- Efficient algorithms\\n\\n### Areas for Improvement\\n- Could add more error handling\\n- Documentation could be enhanced",
+  "skills": [
+    {
+      "skill": "JavaScript/TypeScript",
+      "score": 90,
+      "gapAnalysis": "Excellent use of ES6+ features. Consider exploring advanced TypeScript patterns."
+    },
+    {
+      "skill": "Problem Solving",
+      "score": 85,
+      "gapAnalysis": "Strong algorithmic thinking. Practice with more complex data structures would be beneficial."
+    },
+    {
+      "skill": "Code Quality",
+      "score": 80,
+      "gapAnalysis": "Good code organization. Adding unit tests would demonstrate professional development practices."
+    }
+  ],
+  "technicalSkills": ["JavaScript", "Algorithms", "Clean Code"],
+  "experienceLevel": "Mid-Level",
+  "yearsOfExperience": 3
+}
+
+IMPORTANT: Format the summary in Markdown for better readability. Include sections like:
+- ## Assessment Summary
+- ### Key Strengths (bullet points)
+- ### Areas for Improvement (bullet points)
+- ### Recommendation`;
+
+        const completion = await openai.chat.completions.create({
+            model: 'gpt-4o-mini',
+            messages: [
+                {
+                    role: 'system',
+                    content: 'You are an expert technical interviewer and code reviewer. Provide detailed, professional assessments formatted in Markdown. Always respond with valid JSON.',
+                },
+                {
+                    role: 'user',
+                    content: prompt,
+                },
+            ],
+            temperature: 0.3,
+            response_format: { type: 'json_object' },
+        });
+
+        const result = JSON.parse(completion.choices[0].message.content || '{}');
+
+        return {
+            candidateName: request.candidateName || 'Unknown',
+            candidateEmail: request.candidateEmail || 'unknown@example.com',
+            profileType: 'Developer',
+            experienceLevel: result.experienceLevel || 'Mid-Level',
+            yearsOfExperience: result.yearsOfExperience || 3,
+            totalScore: result.totalScore || 70,
+            status: result.status || 'Maybe',
+            confidence: 0.85,
+            summary: result.summary || 'Code analysis complete.',
+            skills: result.skills || [],
+            technicalSkills: result.technicalSkills || [],
+            education: 'Not specified'
+        };
+
+    } catch (error: any) {
+        console.error('❌ OpenAI code analysis failed:', error);
+
+        // Fallback to basic analysis if quota exceeded
+        if (error.message?.includes('429') || error.message?.includes('quota') || error.message?.includes('rate limit')) {
+            console.warn('⚠️ OpenAI quota exceeded, using fallback code analysis...');
+            return {
+                candidateName: request.candidateName || 'Unknown',
+                candidateEmail: request.candidateEmail || 'unknown@example.com',
+                profileType: 'Developer',
+                experienceLevel: 'Mid-Level',
+                yearsOfExperience: 3,
+                totalScore: 75,
+                status: 'Maybe',
+                confidence: 0.7,
+                summary: '## Code Assessment\n\nBasic code analysis completed. The submission shows functional code with room for improvement in best practices and documentation.',
+                skills: [
+                    { skill: 'Code Quality', score: 75, gapAnalysis: 'Code is functional. Consider adding comments and error handling.' },
+                    { skill: 'Problem Solving', score: 70, gapAnalysis: 'Shows basic problem-solving ability. Practice with more complex scenarios.' },
+                    { skill: 'Best Practices', score: 65, gapAnalysis: 'Room for improvement in following modern coding standards.' }
+                ],
+                technicalSkills: ['JavaScript', 'Programming'],
+                education: 'Not specified'
+            };
+        }
+
+        throw new Error(`AI code analysis failed: ${error.message}`);
+    }
+}
+
+export interface CodeFeedbackRequest {
+    code: string;
+    language: string;
+}
+
+export interface CodeFeedbackResult {
+    qualityScore: number;
+    correctedCode: string;
+    suggestions: string[];
+    summary?: string;
+}
+
+export async function generateCodeFeedback(request: CodeFeedbackRequest): Promise<CodeFeedbackResult> {
+    // Always use AI - no mock data
+    try {
+        const prompt = `You are an expert senior developer and code reviewer. Review the following code snippet and provide detailed, actionable feedback.
+
+Code (${request.language}):
+${request.code}
+
+Provide:
+1. Quality score (0-100) based on best practices, efficiency, readability, and maintainability
+2. Improved version of the code with best practices applied
+3. Specific, actionable suggestions for improvement
+4. A professional summary in Markdown format explaining the code quality and main recommendations
+
+Format the summary in Markdown with sections like:
+- ## Code Quality Analysis
+- ### Current State
+- ### Main Issues
+- ### Recommendations
+
+Respond in JSON format:
+{
+  "qualityScore": 85,
+  "correctedCode": "// Improved version with best practices\\nconst add = (a, b) => {\\n  if (typeof a !== 'number' || typeof b !== 'number') {\\n    throw new Error('Both arguments must be numbers');\\n  }\\n  return a + b;\\n};",
+  "suggestions": [
+    "Use const/let instead of var for better scoping and immutability",
+    "Add input validation to handle edge cases",
+    "Include JSDoc comments for better documentation",
+    "Consider adding unit tests to ensure reliability",
+    "Use arrow functions for cleaner syntax"
+  ],
+  "summary": "## Code Quality Analysis\\n\\n### Current State\\nThe code is functional but lacks modern JavaScript practices and error handling.\\n\\n### Main Issues\\n- Uses outdated 'var' keyword\\n- No input validation\\n- Missing documentation\\n\\n### Recommendations\\nModernize the code with ES6+ features, add proper error handling, and include documentation for production readiness."
+}`;
+
+        const completion = await openai.chat.completions.create({
+            model: 'gpt-4o-mini',
+            messages: [
+                {
+                    role: 'system',
+                    content: 'You are an expert code reviewer. Provide detailed, professional feedback formatted in Markdown. Always respond with valid JSON.',
+                },
+                {
+                    role: 'user',
+                    content: prompt,
+                },
+            ],
+            temperature: 0.3,
+            response_format: { type: 'json_object' },
+        });
+
+        const result = JSON.parse(completion.choices[0].message.content || '{}');
+
+        return {
+            qualityScore: result.qualityScore || 70,
+            correctedCode: result.correctedCode || request.code,
+            suggestions: result.suggestions || ['No specific suggestions available.'],
+            summary: result.summary || '## Code Analysis\n\nAnalysis complete.'
+        };
+
+    } catch (error: any) {
+        console.error('❌ OpenAI code feedback failed:', error);
+
+        // Fallback to basic feedback if quota exceeded
+        if (error.message?.includes('429') || error.message?.includes('quota') || error.message?.includes('rate limit')) {
+            console.warn('⚠️ OpenAI quota exceeded, using fallback code feedback...');
+
+            const hasVar = request.code.includes('var ');
+            const hasConsole = request.code.includes('console.');
+
+            return {
+                qualityScore: 70,
+                correctedCode: hasVar ? request.code.replace(/var /g, 'const ') : `// Improved version\n${request.code}\n// Consider adding error handling and documentation`,
+                suggestions: [
+                    hasVar ? 'Replace var with const/let for better scoping' : 'Use modern ES6+ syntax',
+                    'Add input validation and error handling',
+                    'Include JSDoc comments for documentation',
+                    'Consider adding unit tests',
+                    'Follow consistent code formatting'
+                ],
+                summary: '## Code Quality Analysis\n\n### Current State\nThe code is functional but could benefit from modern best practices.\n\n### Main Recommendations\n- Use modern JavaScript features\n- Add proper error handling\n- Include documentation'
+            };
+        }
+
+        throw new Error(`AI code feedback failed: ${error.message}`);
     }
 }

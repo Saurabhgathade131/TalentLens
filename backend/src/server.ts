@@ -12,8 +12,9 @@ import {
     deleteResume,
     getResumeStats,
     StoredResume,
+    getResumeById,
 } from './services/resumeStorage';
-import { analyzeResume, extractTextFromPDF } from './services/resumeAnalysisService';
+import { analyzeResume, extractTextFromPDF, analyzeCodeSubmission, generateCodeFeedback } from './services/resumeAnalysisService';
 
 dotenv.config();
 
@@ -23,8 +24,14 @@ const PORT = process.env.PORT || 8080;
 app.use(cors());
 app.use(bodyParser.json({ limit: '10mb' }));
 
+import os from 'os';
+
 // ---------- File upload setup ----------
-const uploadDir = path.join(__dirname, '../data/uploads');
+const isLambda = !!process.env.AWS_LAMBDA_FUNCTION_NAME;
+const uploadDir = isLambda
+    ? path.join(os.tmpdir(), 'uploads')
+    : path.join(__dirname, '../data/uploads');
+
 if (!fs.existsSync(uploadDir)) {
     fs.mkdirSync(uploadDir, { recursive: true });
 }
@@ -53,8 +60,8 @@ app.post('/api/uploadResume', upload.single('resume'), async (req, res) => {
         console.log(`📄 Processing resume: ${req.file.originalname}`);
 
         // Get job description parameters from request
-        const targetProfile = req.body.targetProfile || 'Full Stack Developer';
-        const experienceRequired = req.body.experienceRequired || '3-5';
+        const targetProfile = req.body.targetProfile;
+        const experienceRequired = req.body.experienceRequired;
         const jobDescription = req.body.jobDescription || '';
         const candidateName = req.body.candidateName || '';
 
@@ -124,7 +131,7 @@ app.post('/api/uploadResume', upload.single('resume'), async (req, res) => {
             tags: analysis.technicalSkills,
         };
 
-        addResume(storedResume);
+        await addResume(storedResume);
 
         // Prepare response
         const response: any = {
@@ -161,46 +168,56 @@ app.post('/api/generate-score', async (req, res) => {
     try {
         const { id, name, email, codeSubmission } = req.body;
 
-        console.log(`🎯 Generating assessment for: ${name}`);
+        console.log(`🎯 Generating assessment for: ${name} (ID: ${id})`);
 
-        // Mock assessment data - in production, this would call AI service
-        const mockAssessment = {
-            candidateId: id || Date.now().toString(),
-            candidateName: name,
-            candidateEmail: email,
-            totalScore: Math.floor(Math.random() * 30) + 70, // 70-100
-            status: Math.random() > 0.3 ? 'Pass' : (Math.random() > 0.5 ? 'Review' : 'Fail'),
-            summary: `${name} demonstrates strong technical capabilities with a well-rounded skill set. The candidate shows proficiency in modern development practices and has a solid foundation in core technologies. Recommended for next interview stage.`,
-            skills: [
-                {
-                    skill: 'JavaScript/TypeScript',
-                    score: Math.floor(Math.random() * 30) + 70,
-                    gapAnalysis: 'Strong foundation in modern JavaScript. Consider deepening TypeScript expertise.'
-                },
-                {
-                    skill: 'React/Frontend',
-                    score: Math.floor(Math.random() * 30) + 65,
-                    gapAnalysis: 'Good understanding of React patterns. Could benefit from advanced state management.'
-                },
-                {
-                    skill: 'Backend/APIs',
-                    score: Math.floor(Math.random() * 30) + 60,
-                    gapAnalysis: 'Solid API development skills. Microservices architecture knowledge would be valuable.'
-                },
-                {
-                    skill: 'Database Design',
-                    score: Math.floor(Math.random() * 30) + 65,
-                    gapAnalysis: 'Good SQL knowledge. NoSQL experience could be expanded.'
-                },
-                {
-                    skill: 'DevOps/Cloud',
-                    score: Math.floor(Math.random() * 30) + 55,
-                    gapAnalysis: 'Basic cloud knowledge. More hands-on experience with CI/CD would strengthen profile.'
-                }
-            ]
-        };
+        // 1. Try to find a stored resume for this candidate
+        let storedResume: StoredResume | null = null;
+        if (id) {
+            storedResume = await getResumeById(id);
+        }
 
-        res.json(mockAssessment);
+        let analysisResult;
+
+        if (storedResume) {
+            console.log(`📄 Found stored resume for ${name}, re-analyzing...`);
+            // Re-analyze the resume (or we could just return storedResume.evaluation if we trust it)
+            // The user wants "proper analysis", so let's re-run it to be sure, or maybe just return the existing one if it's good?
+            // Re-running allows for updated prompts/logic.
+            analysisResult = await analyzeResume({
+                resumeText: storedResume.resumeContent,
+                fileName: storedResume.fileName,
+                candidateName: name || storedResume.candidateName,
+                // We could pass targetProfile etc. if we had them in the request
+            });
+        } else if (codeSubmission) {
+            console.log(`💻 No resume found, analyzing code submission for ${name}...`);
+            analysisResult = await analyzeCodeSubmission({
+                code: codeSubmission,
+                candidateName: name,
+                candidateEmail: email
+            });
+        } else {
+            // Fallback if no resume and no code - maybe just a basic profile based on name?
+            // Or error? User said "no hardcoded data".
+            // Let's try to be helpful.
+            console.log(`⚠️ No resume or code found for ${name}.`);
+            analysisResult = {
+                candidateName: name,
+                candidateEmail: email,
+                totalScore: 0,
+                status: 'Fail',
+                summary: 'No resume or code submission provided for analysis.',
+                skills: [],
+                technicalSkills: [],
+                education: 'Unknown',
+                experienceLevel: 'Unknown',
+                yearsOfExperience: 0,
+                confidence: 0,
+                profileType: 'Unknown'
+            };
+        }
+
+        res.json(analysisResult);
     } catch (error: any) {
         console.error('❌ Error in generate-score:', error);
         res.status(500).json({ error: error.message || 'Internal server error' });
@@ -212,24 +229,21 @@ app.post('/api/generate-feedback', async (req, res) => {
     try {
         const { code, language } = req.body;
 
-        console.log(`💻 Analyzing code (${language}): ${code.substring(0, 50)}...`);
+        if (!code) {
+            return res.status(400).json({ error: 'Code is required' });
+        }
 
-        // Mock feedback - in production, this would call AI service
-        const mockFeedback = {
-            qualityScore: Math.floor(Math.random() * 30) + 65, // 65-95
-            correctedCode: code.includes('var')
-                ? code.replace(/var /g, 'const ').replace(/function add/g, 'const add = ')
-                : `// Improved version\n${code}\n// Added error handling and type safety`,
-            suggestions: [
-                'Consider using const/let instead of var for better scoping',
-                'Add input validation and error handling',
-                'Include JSDoc comments for better documentation',
-                'Consider adding unit tests for this function',
-                'Use descriptive variable names for better readability'
-            ]
-        };
+        console.log(`💻 Analyzing code (${language || 'javascript'}): ${code.substring(0, 50)}...`);
 
-        res.json(mockFeedback);
+        // Use AI service to generate code feedback
+        const feedback = await generateCodeFeedback({
+            code,
+            language: language || 'javascript'
+        });
+
+        console.log(`✅ Code analysis complete. Quality score: ${feedback.qualityScore}`);
+
+        res.json(feedback);
     } catch (error: any) {
         console.error('❌ Error in generate-feedback:', error);
         res.status(500).json({ error: error.message || 'Internal server error' });
@@ -248,17 +262,18 @@ app.get('/api/getResumes', async (req, res) => {
     try {
         const action = req.query.action as string;
         if (action === 'stats') {
-            const stats = getResumeStats();
+            const stats = await getResumeStats();
+            const allResumes = await getAllResumes();
             const passRate = stats.total
-                ? Math.round((getAllResumes().resumes.filter(r => r.evaluation.status === 'Pass').length / stats.total) * 100)
+                ? Math.round((allResumes.resumes.filter(r => r.evaluation.status === 'Pass').length / stats.total) * 100)
                 : 0;
             return res.json({ ...stats, passRate });
         }
         if (action === 'search') {
             const q = (req.query.q as string) || '';
-            return res.json(searchResumes(q));
+            return res.json(await searchResumes(q));
         }
-        const { resumes } = getAllResumes(100);
+        const { resumes } = await getAllResumes(100);
         res.json(resumes);
     } catch (e: any) {
         console.error(e);
@@ -269,7 +284,7 @@ app.get('/api/getResumes', async (req, res) => {
 app.delete('/api/deleteResume', async (req, res) => {
     try {
         const id = req.query.id as string;
-        if (deleteResume(id)) {
+        if (await deleteResume(id)) {
             res.sendStatus(200);
         } else {
             res.status(404).json({ error: 'Resume not found' });
@@ -279,14 +294,21 @@ app.delete('/api/deleteResume', async (req, res) => {
     }
 });
 
-app.listen(PORT, () => {
-    console.log(`\n✅ Server running on port ${PORT}`);
-    console.log(`📡 API available at http://localhost:${PORT}`);
-    console.log(`\nAvailable endpoints:`);
-    console.log(`  POST   /api/uploadResume       - Upload and analyze resume with JD matching`);
-    console.log(`  POST   /api/generate-score     - Generate candidate assessment`);
-    console.log(`  POST   /api/generate-feedback  - Generate code quality feedback`);
-    console.log(`  GET    /api/getResumes         - Get all resumes`);
-    console.log(`  DELETE /api/deleteResume       - Delete a resume`);
-    console.log(`  GET    /api/test               - Health check\n`);
-});
+// Only start server if running directly (not imported)
+if (require.main === module) {
+    app.listen(PORT, () => {
+        console.log(`\n✅ Server running on port ${PORT}`);
+        console.log(`📡 API available at http://localhost:${PORT}`);
+        console.log(`\nAvailable endpoints:`);
+        console.log(`  POST   /api/uploadResume       - Upload and analyze resume with JD matching`);
+        console.log(`  POST   /api/generate-score     - Generate candidate assessment`);
+        console.log(`  POST   /api/generate-feedback  - Generate code quality feedback`);
+        console.log(`  GET    /api/getResumes         - Get all resumes`);
+        console.log(`  DELETE /api/deleteResume       - Delete a resume`);
+        console.log(`  GET    /api/test               - Health check\n`);
+    });
+}
+
+// Export app for serverless deployment
+export default app;
+
